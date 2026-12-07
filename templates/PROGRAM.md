@@ -214,7 +214,7 @@ If ALL of:
   - respects no_evolve_sections,
   - not in forbidden_files,
 
-then **auto-apply** — skip to step 9 as if the human had approved. Post a one-line confirmation to the notification channel ("✓ auto-applied: <file> — <description>") so the human sees what changed, but do not wait for approval.
+then **auto-apply** — skip to step 9 as if the human had approved. Record the confirmation ("✓ auto-applied: <file> — <description>") by (a) appending it to `<workspace_path>/memory/state/autoevolve-applied.log` and (b) adding a LOW-priority entry to `<workspace_path>/memory/state/notifications.json` under `pending` (source: "autoevolve", requires_action: false) so it reaches the human batched in the fleet digest. **NEVER post mutation confirmations directly to Discord/DM** — they are pipeline noise there (human feedback 2026-07-05). Do not wait for approval.
 
 Otherwise (mutation is too large, or touches protected surfaces), fall through to the standard review flow below.
 
@@ -262,20 +262,24 @@ Check whether the human approved or rejected the proposal from step 8.
 **All git commands in this step run inside `workspace_path`** (the agent's workspace repo, NOT the autoevolve repo).
 
 - **Approved** (thumbsup reaction on the Discord DM, or explicit approval):
-  1. First, check the workspace for uncommitted changes:
+  Apply in a **throwaway git worktree**, never in the agent's live checkout. The agent's own cycles keep `memory/state/*` dirty all day, so a whole-tree `git status --porcelain` check blocks every run, and a merge in the live tree would put an unreviewed change on `main`.
+  1. Create the worktree off the remote default branch:
      ```bash
      cd <workspace_path>
-     git status --porcelain
+     git fetch origin
+     wt=$(mktemp -d)
+     git worktree add -b evolve/<agent_name>/<date>-<short-description> "$wt" origin/main
      ```
-     If there are uncommitted changes, **stop and notify the human** — do not create a branch on top of a dirty tree. The agent may be mid-session. Wait for a clean state.
-  2. Create branch: `git checkout -b evolve/<agent_name>/<date>-<short-description>`
-  3. Apply the change to the target file (at `<workspace_path>/<file>`)
-  4. `git add <file> && git commit -m "evolve: <description>"`
-  5. `git checkout main && git merge evolve/<agent_name>/<date>-<short-description>`
-  6. `git push origin main`
-  7. Record in `local/experiments.tsv` (back in the autoevolve directory):
+     Do not look at the live tree's `git status`. Only the target file matters: if `<file>` itself has uncommitted edits in the live tree, **stop and retry next cycle**, log the skip to `<workspace_path>/memory/state/autoevolve.log`, and **do NOT notify the human** (a dirty file is a normal transient state; human feedback 2026-07-05: these "halted/paused" DMs are noise). Only if the same mutation has been blocked 3+ consecutive cycles, add a LOW-priority entry to `memory/state/notifications.json` for the fleet digest.
+  2. In `$wt`, apply the change to `<file>`, then `git add <file> && git commit -m "evolve: <description>"`.
+  3. Push the branch: `git push origin evolve/<agent_name>/<date>-<short-description>`.
+  4. Land it:
+     - If the workspace has a PR gate (a `scripts/governed_pr.sh`, or `<file>` is under `.claude/rules/`, `systems/`, `scripts/`, `config/`, `dashboard/`, `shared/`, `hq/`, or is a `CLAUDE.md` / `SOUL.md`): open a PR with `gh pr create --base main --head evolve/<agent_name>/<date>-<short-description>`. **Never merge it yourself and never push to `main`**; the gate or the human merges. Record status `pr-open` in step 6 below.
+     - Otherwise (an ungoverned file in a workspace with no gate): `git -C "$wt" push origin HEAD:main`.
+  5. Clean up: `git worktree remove --force "$wt"`. The live checkout is untouched, so the agent's in-flight edits are never swept into the mutation.
+  6. Record in `local/experiments.tsv` (back in the autoevolve directory):
      ```
-     <date>\t<commit>\t<file>\t<type>\t<description>\t<current_score>\t-\tpending
+     <date>\t<commit>\t<file>\t<type>\t<description>\t<current_score>\t-\t<pending|pr-open>
      ```
 
 - **Rejected** (thumbsdown reaction, explicit rejection, or no response after a reasonable period):
